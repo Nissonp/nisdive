@@ -29,7 +29,13 @@ fn process_enforces_the_gate_and_has_no_listener() {
     assert_eq!(status["outcome"], "status");
     assert_eq!(status["phase"], 7);
     assert_eq!(status["lane"], "personal");
-    assert_eq!(status["dispatch_mode"], "deferred-phase-1");
+    // Windows sends real input through SendInput; other builds defer it.
+    let expected_mode = if cfg!(windows) {
+        "windows-sendinput"
+    } else {
+        "deferred-phase-1"
+    };
+    assert_eq!(status["dispatch_mode"], expected_mode);
     let seal = status["network_seal"].as_str().unwrap();
     assert!(seal == "sealed" || seal.starts_with("unsealed:"), "{seal}");
 
@@ -64,28 +70,47 @@ fn process_enforces_the_gate_and_has_no_listener() {
             "context":{"foreground_process":"msedge.exe","window_title":"Order review","control_name":"Pay now","target_named":true}
         }),
     );
-    assert_eq!(pay["outcome"], "approval_required");
-    let token = pay["display_token"].as_str().unwrap().to_string();
-    let challenge = pay["challenge_id"].as_str().unwrap().to_string();
+    // On Windows the policy process re-reads the live foreground window. When
+    // that window is not the "Order review" window named above (or is a
+    // never-capture window), the proposal is denied before any approval, and
+    // nothing is clicked. The approval gate itself is covered by the policy
+    // unit tests, which use a mock desktop.
+    let live_window_denied = cfg!(windows)
+        && pay["outcome"] == "denied"
+        && matches!(
+            pay["reasons"][0].as_str().unwrap_or(""),
+            "target_changed" | "target_unverified" | "never_capture"
+        );
+    let mut token = String::from("no-token-issued");
+    if !live_window_denied {
+        assert_eq!(pay["outcome"], "approval_required", "{pay}");
+        token = pay["display_token"].as_str().unwrap().to_string();
+        let challenge = pay["challenge_id"].as_str().unwrap().to_string();
 
-    let bad = roundtrip(
-        &mut stdin,
-        &mut reader,
-        &json!({
-            "op":"confirm","id":"bad","lane":"personal","challenge_id":challenge,"token":"QQQQQQ","origin":"physical_keyboard"
-        }),
-    );
-    assert_eq!(bad["reasons"][0], "token_mismatch");
+        let bad = roundtrip(
+            &mut stdin,
+            &mut reader,
+            &json!({
+                "op":"confirm","id":"bad","lane":"personal","challenge_id":challenge,"token":"QQQQQQ","origin":"physical_keyboard"
+            }),
+        );
+        assert_eq!(bad["reasons"][0], "token_mismatch");
 
-    let good = roundtrip(
-        &mut stdin,
-        &mut reader,
-        &json!({
-            "op":"confirm","id":"ok","lane":"personal","challenge_id":challenge,"token":token,"origin":"physical_keyboard"
-        }),
-    );
-    assert_eq!(good["outcome"], "confirmed");
-    assert_eq!(good["dispatch"]["state"], "deferred");
+        let good = roundtrip(
+            &mut stdin,
+            &mut reader,
+            &json!({
+                "op":"confirm","id":"ok","lane":"personal","challenge_id":challenge,"token":token,"origin":"physical_keyboard"
+            }),
+        );
+        assert_eq!(good["outcome"], "confirmed");
+        if cfg!(windows) {
+            let state = good["dispatch"]["state"].as_str().unwrap_or("");
+            assert!(matches!(state, "performed" | "aborted"), "{good}");
+        } else {
+            assert_eq!(good["dispatch"]["state"], "deferred");
+        }
+    }
 
     let blocked = roundtrip(
         &mut stdin,

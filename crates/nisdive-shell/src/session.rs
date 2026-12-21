@@ -820,6 +820,13 @@ impl PolicyClient {
         }
         let plan = policy_spawn_plan(program, home, lane);
         let mut command = Command::new(&plan.program);
+        #[cfg(windows)]
+        {
+            // Do not open a console window for the policy process.
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
         command
             .args(&plan.args)
             .stdin(Stdio::piped())

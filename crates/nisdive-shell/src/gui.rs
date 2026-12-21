@@ -230,6 +230,11 @@ impl eframe::App for NisDiveApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Keep the dark, high-contrast style even when Windows uses the light theme.
+        if ctx.theme() != egui::Theme::Dark {
+            ctx.set_theme(egui::Theme::Dark);
+        }
+        style_context(ctx);
         let _keep_tray = self.tray.is_some();
         if self.quit {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);

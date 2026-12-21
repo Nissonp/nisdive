@@ -5,6 +5,8 @@
 //! call a model.
 
 #![forbid(unsafe_code)]
+// Release builds open no console window on Windows.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod chords;
 mod gui;

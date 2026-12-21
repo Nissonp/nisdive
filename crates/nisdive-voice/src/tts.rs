@@ -137,7 +137,12 @@ impl Speaker for WindowsSpeaker {
         let script = format!(
             "Add-Type -AssemblyName System.Speech; $t = Get-Content -Raw -LiteralPath {path}; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Speak($t)"
         );
-        let child = std::process::Command::new("powershell.exe")
+        let mut command = std::process::Command::new("powershell.exe");
+        // Do not flash a console window while speaking.
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+        let child = command
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .spawn()
             .map_err(|_| VoiceError::Speech)?;
