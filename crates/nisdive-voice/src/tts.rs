@@ -81,15 +81,70 @@ impl Speaker for HttpSpeaker {
                 ("/", json!({"text": clipped}).to_string())
             }
         };
+        // Stop the previous reply before its buffer is replaced: Windows plays
+        // straight out of `last_audio`, so that memory must stay alive and unchanged.
+        playback::stop();
         self.last_audio = self
             .client
             .post(&self.url, path, body.as_bytes(), "application/json")?;
+        playback::play(&self.last_audio);
         Ok(())
     }
 
     fn stop(&mut self) {
+        playback::stop();
         self.last_audio.clear();
     }
+}
+
+impl Drop for HttpSpeaker {
+    fn drop(&mut self) {
+        playback::stop();
+    }
+}
+
+/// Plays the WAV returned by a local Piper or Kokoro server.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod playback {
+    use std::ffi::c_void;
+
+    const SND_ASYNC: u32 = 0x0001;
+    const SND_NODEFAULT: u32 = 0x0002;
+    const SND_MEMORY: u32 = 0x0004;
+
+    #[link(name = "winmm")]
+    extern "system" {
+        fn PlaySoundW(sound: *const c_void, module: *mut c_void, flags: u32) -> i32;
+    }
+
+    pub fn play(wav: &[u8]) {
+        if wav.len() < 44 || &wav[..4] != b"RIFF" {
+            return;
+        }
+        // SAFETY: SND_MEMORY takes a pointer to a WAV image in memory. The caller
+        // keeps `wav` alive and unchanged until the next stop() or play().
+        unsafe {
+            PlaySoundW(
+                wav.as_ptr() as *const c_void,
+                std::ptr::null_mut(),
+                SND_ASYNC | SND_MEMORY | SND_NODEFAULT,
+            );
+        }
+    }
+
+    pub fn stop() {
+        // SAFETY: a null sound stops any sound started by PlaySound in this process.
+        unsafe {
+            PlaySoundW(std::ptr::null(), std::ptr::null_mut(), 0);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod playback {
+    pub fn play(_wav: &[u8]) {}
+    pub fn stop() {}
 }
 
 /// Built-in Windows voice. The reply text is written to a file and read by

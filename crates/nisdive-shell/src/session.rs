@@ -55,6 +55,10 @@ pub struct Session {
     capture_blocked: bool,
     guide_marks: Vec<Mark>,
     show_numbers: bool,
+    listen_started: Option<std::time::Instant>,
+    /// Set when Ctrl+Shift+Space was tapped instead of held: keep listening
+    /// until the next press ends it.
+    tap_latched: bool,
     _lock: File,
 }
 
@@ -102,6 +106,8 @@ impl Session {
             capture_blocked: false,
             guide_marks: Vec::new(),
             show_numbers: false,
+            listen_started: None,
+            tap_latched: false,
             _lock: lock,
         })
     }
@@ -122,6 +128,14 @@ impl Session {
     }
 
     pub fn talk_down(&mut self) -> Outcome {
+        if self.state.listening && self.tap_latched {
+            // Second tap after a quick tap: this press ends the recording.
+            self.tap_latched = false;
+            self.speaker.stop();
+            let outcome = self.finish_listen(false);
+            self.speak_reply(&outcome.text);
+            return outcome;
+        }
         let outcome = self.begin_listen();
         self.speak_reply(&outcome.text);
         outcome
@@ -131,6 +145,20 @@ impl Session {
         if !self.state.listening {
             return self.pack(String::new(), None, false);
         }
+        if self.tap_latched {
+            // Already waiting for the next tap.
+            return self.pack(String::new(), None, false);
+        }
+        let held = self
+            .listen_started
+            .map(|started| started.elapsed())
+            .unwrap_or_default();
+        if held < std::time::Duration::from_millis(600) {
+            // A quick tap starts listening and keeps going, like the Talk button.
+            self.tap_latched = true;
+            return self.pack(String::new(), None, false);
+        }
+        self.listen_started = None;
         self.speaker.stop();
         let outcome = self.finish_listen(false);
         self.speak_reply(&outcome.text);
@@ -159,6 +187,8 @@ impl Session {
             self.mic.cancel();
             self.state.listening = false;
         }
+        self.listen_started = None;
+        self.tap_latched = false;
         self.state.guide = false;
         self.show_numbers = false;
         self.guide_marks.clear();
@@ -550,6 +580,8 @@ impl Session {
         match self.mic.start() {
             Ok(()) => {
                 self.state.listening = true;
+                self.listen_started = Some(std::time::Instant::now());
+                self.tap_latched = false;
                 self.pack(
                     "Listening. Release Ctrl+Shift+Space, tap Talk again, or press Esc.".into(),
                     None,
@@ -562,6 +594,8 @@ impl Session {
 
     fn finish_listen(&mut self, cancel: bool) -> Outcome {
         self.state.listening = false;
+        self.listen_started = None;
+        self.tap_latched = false;
         match finish_capture(self.mic.as_mut(), self.transcriber.as_mut(), cancel) {
             Ok(MicOutcome::Cancelled) => self.pack("Microphone stopped.".into(), None, false),
             Ok(MicOutcome::Listening) => self.pack(String::new(), None, false),
