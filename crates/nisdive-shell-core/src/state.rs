@@ -140,7 +140,7 @@ impl ShellState {
             hotkey: hotkey.into(),
             planner_armed: false,
             guide: false,
-            voice_enabled: false,
+            voice_enabled: true,
             muted: false,
             listening: false,
             desktop: DesktopSnap::default(),

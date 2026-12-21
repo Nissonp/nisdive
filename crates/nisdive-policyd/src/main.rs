@@ -1,3 +1,6 @@
+// Release builds open no console window on Windows.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match nisdive_policyd::parse_args(args) {
