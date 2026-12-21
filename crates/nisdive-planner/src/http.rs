@@ -69,7 +69,8 @@ fn connect(endpoint: &Endpoint) -> Result<TcpStream, PlanError> {
         format!("{}:{}", endpoint.host, endpoint.port)
     };
     let stream = TcpStream::connect(address).map_err(|_| PlanError::Transport)?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
+    // Local CPU models can take well over 8 s to answer a screen-sized prompt.
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(8)));
     Ok(stream)
 }

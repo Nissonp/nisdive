@@ -40,7 +40,7 @@ impl LoopbackClient {
             format!("{}:{}", endpoint.host, endpoint.port)
         };
         let mut stream = TcpStream::connect(address).map_err(|_| VoiceError::Transport)?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(8)));
         stream
             .write_all(&request)
@@ -93,7 +93,8 @@ fn read_http(reader: &mut impl Read) -> Result<Vec<u8>, VoiceError> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
     loop {
-        if buf.len() > 1_048_576 {
+        // Spoken replies from a neural voice are 16-bit WAV and can exceed 1 MB.
+        if buf.len() > 16_777_216 {
             return Err(VoiceError::Transport);
         }
         match reader.read(&mut tmp) {
