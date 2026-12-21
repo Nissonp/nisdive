@@ -241,10 +241,14 @@ impl eframe::App for NisDiveApp {
             return;
         }
         pump_tray();
-        ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        let poll = if self.session.hands_free_on() { 40 } else { 80 };
+        ctx.request_repaint_after(std::time::Duration::from_millis(poll));
         self.sync_escape();
         let escaped = self.poll_global(ctx);
         self.poll_tray(ctx);
+        if let Some(outcome) = self.session.hands_free_tick() {
+            self.apply(ctx, outcome);
+        }
         if self.session.state.escape_is_captured()
             && !escaped
             && ctx.input(|input| input.key_pressed(egui::Key::Escape))
@@ -282,6 +286,48 @@ impl eframe::App for NisDiveApp {
                 .size(13.0),
             );
             ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let on = self.session.hands_free_on();
+                let text = egui::RichText::new(if on {
+                    "Hands-Free: ON"
+                } else {
+                    "Hands-Free: OFF"
+                })
+                .size(16.0)
+                .strong()
+                .color(if on { INK } else { PAPER });
+                let button = egui::Button::new(text)
+                    .fill(if on { SAND } else { INK_RAISED })
+                    .min_size(egui::vec2(170.0, 32.0));
+                if ui
+                    .add(button)
+                    .on_hover_text(
+                        "Just talk: NisDive listens, answers out loud, and listens again. The microphone pauses while NisDive speaks. Esc turns it off.",
+                    )
+                    .clicked()
+                {
+                    let line = if on { "handsfree off" } else { "handsfree on" };
+                    let outcome = self.session.command(line);
+                    self.apply(ctx, outcome);
+                }
+                if on {
+                    let mic = self
+                        .session
+                        .microphone_name()
+                        .unwrap_or("Windows default microphone")
+                        .to_string();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}
+Mic: {mic}",
+                            self.session.hands_free_status().label()
+                        ))
+                        .color(SAND)
+                        .size(12.0),
+                    );
+                }
+            });
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let label = if self.session.state.listening {
                     "Stop"

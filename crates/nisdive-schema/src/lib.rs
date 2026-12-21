@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 mod action;
+mod apps;
 mod home;
 mod hotkey;
 mod lane;
@@ -15,6 +16,7 @@ mod protocol;
 mod text;
 
 pub use action::{validate_action, ActionError, DesktopAction, ACTION_KINDS};
+pub use apps::{app_target, friendly_name, site_target};
 pub use home::{default_home, home_from_env, HostOs};
 pub use hotkey::{is_canonical_hotkey, CANONICAL_HOTKEY_KEYS};
 pub use lane::LaneId;

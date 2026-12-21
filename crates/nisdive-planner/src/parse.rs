@@ -7,10 +7,25 @@ use crate::PlanError;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Envelope {
+    #[serde(default)]
+    reply: String,
+    #[serde(default)]
     actions: Vec<DesktopAction>,
 }
 
+/// What the planner decided: a short spoken reply and zero or more actions.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PlanOutput {
+    pub reply: String,
+    pub actions: Vec<DesktopAction>,
+}
+
 pub fn parse_model_output(text: &str, canary: &str) -> Result<Vec<DesktopAction>, PlanError> {
+    parse_model_reply(text, canary).map(|output| output.actions)
+}
+
+/// Parse a model reply of the form {"reply": "...", "actions": [...]}.
+pub fn parse_model_reply(text: &str, canary: &str) -> Result<PlanOutput, PlanError> {
     if !canary.is_empty() && text.contains(canary) {
         return Err(PlanError::Injection);
     }
@@ -22,18 +37,78 @@ pub fn parse_model_output(text: &str, canary: &str) -> Result<Vec<DesktopAction>
     if envelope.actions.len() > 8 {
         return Err(PlanError::BadOutput);
     }
-    for action in &envelope.actions {
-        validate_action(action).map_err(|_| PlanError::BadOutput)?;
-        if planner_blocks(action) || action_contains_canary(action, canary) {
+    let mut actions = Vec::with_capacity(envelope.actions.len());
+    for action in envelope.actions {
+        let action = normalize_open(action);
+        validate_action(&action).map_err(|_| PlanError::BadOutput)?;
+        if planner_blocks(&action) || action_contains_canary(&action, canary) {
             return Err(PlanError::Injection);
         }
+        actions.push(action);
     }
-    Ok(envelope.actions)
+    Ok(PlanOutput {
+        reply: clean_reply(&envelope.reply),
+        actions,
+    })
+}
+
+/// Spoken reply: one line, no markup, at most 300 characters.
+fn clean_reply(reply: &str) -> String {
+    let mut out = String::new();
+    for ch in reply.chars() {
+        let ch = if ch.is_control() { ' ' } else { ch };
+        if matches!(ch, '*' | '#' | '\u{60}' | '_') {
+            continue;
+        }
+        if ch == ' ' && out.ends_with(' ') {
+            continue;
+        }
+        out.push(ch);
+        if out.chars().count() >= 300 {
+            break;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Small models often write "youtube.com" or "Notepad". Make those openable.
+fn normalize_open(action: DesktopAction) -> DesktopAction {
+    let DesktopAction::Open { target } = action else {
+        return action;
+    };
+    let trimmed = target.trim().trim_end_matches(['.', '/']).to_string();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return DesktopAction::Open { target: trimmed };
+    }
+    if let Some(app) = nisdive_schema::app_target(&lower) {
+        return DesktopAction::Open { target: app.into() };
+    }
+    if let Some(site) = nisdive_schema::site_target(&lower) {
+        return DesktopAction::Open { target: site };
+    }
+    DesktopAction::Open { target: trimmed }
+}
+
+/// Drop "type" actions the user never asked for. A small model sometimes
+/// answers small talk by typing into whatever window has focus.
+pub fn drop_unrequested_typing(goal: &str, actions: Vec<DesktopAction>) -> Vec<DesktopAction> {
+    let lower = goal.to_ascii_lowercase();
+    let asked = ["type", "write", "enter", "fill", "search for", "put in", "spell", "dictate"]
+        .iter()
+        .any(|word| lower.contains(word));
+    if asked {
+        return actions;
+    }
+    actions
+        .into_iter()
+        .filter(|action| !matches!(action, DesktopAction::Type { .. }))
+        .collect()
 }
 
 pub fn extract_model_text(body: &str) -> Result<String, PlanError> {
     let value: Value = serde_json::from_str(body.trim()).map_err(|_| PlanError::BadOutput)?;
-    if value.get("actions").is_some() {
+    if value.get("actions").is_some() || value.get("reply").is_some() {
         return Ok(body.trim().to_string());
     }
     if let Some(text) = value
@@ -119,8 +194,30 @@ fn planner_blocks(action: &DesktopAction) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_model_text, parse_model_output};
+    use super::{drop_unrequested_typing, extract_model_text, parse_model_output, parse_model_reply};
     use nisdive_schema::DesktopAction;
+
+    #[test]
+    fn replies_and_open_targets() {
+        let chat = parse_model_reply(r#"{"reply":"Not much! How can I help?","actions":[]}"#, "C").unwrap();
+        assert_eq!(chat.reply, "Not much! How can I help?");
+        assert!(chat.actions.is_empty());
+        let only = parse_model_reply(r#"{"reply":"Hi."}"#, "C").unwrap();
+        assert!(only.actions.is_empty());
+
+        let open = parse_model_reply(
+            r#"{"reply":"Opening Notepad.","actions":[{"kind":"open","target":"Notepad"},{"kind":"open","target":"youtube.com"}]}"#,
+            "C",
+        )
+        .unwrap();
+        assert_eq!(open.actions[0], DesktopAction::Open { target: "notepad.exe".into() });
+        assert_eq!(open.actions[1], DesktopAction::Open { target: "https://www.youtube.com".into() });
+        assert!(parse_model_reply(r#"{"reply":"ok","actions":[{"kind":"open","target":"powershell"}]}"#, "C").is_err());
+
+        let typed = vec![DesktopAction::Type { text: "hey".into() }];
+        assert!(drop_unrequested_typing("hey what's up", typed.clone()).is_empty());
+        assert_eq!(drop_unrequested_typing("type hello world", typed).len(), 1);
+    }
 
     #[test]
     fn schema_and_injection_cases() {

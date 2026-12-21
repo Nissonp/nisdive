@@ -1,5 +1,5 @@
 use nisdive_schema::{
-    validate_action, ActionContext, CommandTag, ConfirmationOrigin, DesktopAction, LaneId,
+    app_target, friendly_name, site_target, validate_action, ActionContext, CommandTag, ConfirmationOrigin, DesktopAction, LaneId,
     PolicyRequest, PolicyResponse, PrivacyMatchKind, TOKEN_ALPHABET,
 };
 use serde::Deserialize;
@@ -118,6 +118,10 @@ pub struct ShellState {
     pub voice_enabled: bool,
     pub muted: bool,
     pub listening: bool,
+    /// Hands-free conversation: listen continuously and answer out loud.
+    pub handsfree: bool,
+    /// Short sentence to say out loud for the last command, such as "Opening Notepad."
+    pub speech_hint: Option<String>,
     desktop: DesktopSnap,
     overlays: Vec<OverlayTarget>,
     recording: Option<String>,
@@ -143,6 +147,8 @@ impl ShellState {
             voice_enabled: true,
             muted: false,
             listening: false,
+            handsfree: false,
+            speech_hint: None,
             desktop: DesktopSnap::default(),
             overlays: Vec::new(),
             recording: None,
@@ -269,9 +275,29 @@ impl ShellState {
                 Effect::None,
             );
         }
+        self.speech_hint = None;
         let normalized = normalize(trimmed);
         if normalized.is_empty() {
             return self.done(None, Effect::None);
+        }
+        // Spoken commands arrive as "Open Notepad." or "Please scroll down."
+        let intent = intent_text(&normalized);
+        if let Some(on) = handsfree_command(&intent) {
+            if on && !self.voice_enabled {
+                return self.done(Some("Voice is off. Say or type voice on first.".into()), Effect::None);
+            }
+            self.handsfree = on;
+            let message = if on {
+                "Hands-free is on. Just talk; NisDive answers out loud and listens again. It does not listen while it is speaking. Say or type handsfree off, or press Esc, to stop."
+            } else {
+                "Hands-free is off. Ctrl+Shift+Space or Talk starts the microphone."
+            };
+            self.speech_hint = Some(if on {
+                "Hands-free is on. I'm listening.".into()
+            } else {
+                "Hands-free is off.".into()
+            });
+            return self.done(Some(message.into()), Effect::None);
         }
         if normalized == "help" || normalized == "?" {
             self.follow_up = FollowUp::Help;
@@ -351,6 +377,9 @@ impl ShellState {
         }
         if normalized == "voice on" || normalized == "voice off" {
             self.voice_enabled = normalized == "voice on";
+            if !self.voice_enabled {
+                self.handsfree = false;
+            }
             let message = if self.voice_enabled {
                 "Voice is on. Push-to-talk uses the local speech engine. Voice cannot approve a confirmation."
             } else {
@@ -404,9 +433,14 @@ impl ShellState {
                 Effect::None,
             );
         }
-        if let Some(action) = local_desktop(&normalized, &self.desktop) {
+        if let Some(action) = local_desktop(&intent, &self.desktop) {
             let context = self.desktop.context();
             return self.propose_action(action, context);
+        }
+        if let Some(target) = local_open(&intent) {
+            self.speech_hint = Some(format!("Opening {}.", friendly_name(&target)));
+            let context = self.desktop.context();
+            return self.propose_action(DesktopAction::Open { target }, context);
         }
         if self.planner_armed {
             self.working = true;
@@ -666,6 +700,7 @@ impl ShellState {
     }
 
     fn begin_kill(&mut self, hide: bool, quit: bool) -> Step {
+        self.handsfree = false;
         self.generation = self.generation.saturating_add(1);
         self.pending = None;
         self.working = false;
@@ -988,6 +1023,71 @@ fn local_desktop(normalized: &str, desk: &DesktopSnap) -> Option<DesktopAction> 
         _ => return None,
     };
     Some(action)
+}
+
+/// Lowercase words with spoken padding removed: "Please open Notepad." -> "open notepad".
+fn intent_text(normalized: &str) -> String {
+    let mut text: String = normalized
+        .trim()
+        .trim_end_matches(['.', '!', '?', ','])
+        .replace([',', '!', '?'], "")
+        .trim()
+        .to_string();
+    for prefix in [
+        "hey nisdive ",
+        "nisdive ",
+        "okay ",
+        "ok ",
+        "please ",
+        "can you please ",
+        "could you please ",
+        "can you ",
+        "could you ",
+        "would you ",
+        "will you ",
+    ] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            text = rest.trim().to_string();
+        }
+    }
+    for suffix in [" please", " for me", " now"] {
+        if let Some(rest) = text.strip_suffix(suffix) {
+            text = rest.trim().to_string();
+        }
+    }
+    text
+}
+
+fn handsfree_command(intent: &str) -> Option<bool> {
+    let squashed = intent.replace(['-', ' '], "");
+    match squashed.as_str() {
+        "handsfreeon" | "handsfree" | "turnonhandsfree" | "turnhandsfreeon" | "starthandsfree" => {
+            Some(true)
+        }
+        "handsfreeoff" | "turnoffhandsfree" | "turnhandsfreeoff" | "stophandsfree"
+        | "stoplistening" => Some(false),
+        _ => None,
+    }
+}
+
+/// "open notepad", "launch calculator", "go to youtube.com" -> a safe open target.
+/// Unknown names go to the planner instead.
+fn local_open(intent: &str) -> Option<String> {
+    let rest = ["open up ", "open ", "launch ", "start ", "go to ", "bring up ", "pull up "]
+        .iter()
+        .find_map(|prefix| intent.strip_prefix(prefix))?;
+    let rest = rest.trim();
+    let rest = rest.strip_prefix("the ").unwrap_or(rest);
+    let rest = rest.strip_suffix(" app").unwrap_or(rest);
+    let rest = rest.strip_suffix(" website").unwrap_or(rest);
+    let rest = rest.strip_suffix(" site").unwrap_or(rest).trim();
+    if rest.is_empty() {
+        return None;
+    }
+    if let Some(app) = app_target(rest) {
+        return Some(app.to_string());
+    }
+    site_target(rest)
 }
 
 fn is_key_material(normalized: &str) -> bool {

@@ -20,9 +20,10 @@ mod dpapi;
 pub use endpoint::{classify_endpoint, Endpoint, Scheme};
 pub use http::SocketTransport;
 pub use keys::{open_home_store, AuthenticatedFileStore, KeyError, SecretStore};
-pub use parse::parse_model_output;
+pub use nisdive_schema::{app_target, friendly_name, site_target};
+pub use parse::{drop_unrequested_typing, parse_model_output, parse_model_reply, PlanOutput};
 pub use plan::{load_planner_config, Planner, PlannerConfig, Provider, SpyTransport};
-pub use prompt::build_prompt;
+pub use prompt::{build_prompt, build_prompt_with_history, Turn};
 
 use std::fmt;
 

@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::endpoint::{classify_endpoint, Endpoint};
-use crate::parse::{extract_model_text, parse_model_output};
-use crate::prompt::build_prompt;
+use crate::parse::{extract_model_text, parse_model_reply, PlanOutput};
+use crate::prompt::{build_prompt_with_history, Turn};
 use crate::{ModelTransport, PlanError};
 
 fn local_only_default() -> bool {
@@ -156,18 +156,19 @@ pub fn build_outbound(
             if let Some(key) = api_key {
                 headers.push(("authorization".into(), format!("Bearer {key}")));
             }
-            (
-                "/chat/completions".into(),
-                json!({
-                    "model": config.model,
-                    "temperature": 0,
-                    "messages": [
-                        {"role": "system", "content": system},
-                        {"role": "user", "content": user}
-                    ]
-                })
-                .to_string(),
-            )
+            let mut body = json!({
+                "model": config.model,
+                "temperature": 0,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user}
+                ]
+            });
+            if config.provider == Provider::Ollama {
+                // Constrain a small local model to valid JSON.
+                body["response_format"] = json!({"type": "json_object"});
+            }
+            ("/chat/completions".into(), body.to_string())
         }
     };
     let path = join_path(&endpoint.path, &suffix);
@@ -211,8 +212,18 @@ impl<T: ModelTransport> Planner<T> {
     }
 
     pub fn plan(&mut self, goal: &str, view: &PlannerView) -> Result<Vec<DesktopAction>, PlanError> {
+        self.plan_reply(goal, view, &[]).map(|output| output.actions)
+    }
+
+    /// Plan a goal and return the spoken reply with the actions.
+    pub fn plan_reply(
+        &mut self,
+        goal: &str,
+        view: &PlannerView,
+        history: &[Turn],
+    ) -> Result<PlanOutput, PlanError> {
         let endpoint = self.config.endpoint()?;
-        let prompt = build_prompt(goal, view, &self.canary);
+        let prompt = build_prompt_with_history(goal, view, &self.canary, history);
         let outbound = build_outbound(
             &self.config,
             &endpoint,
@@ -229,7 +240,9 @@ impl<T: ModelTransport> Planner<T> {
             .transport
             .complete(&endpoint, &outbound.path, &outbound.body, &header_refs)?;
         let text = extract_model_text(&raw)?;
-        parse_model_output(&text, &self.canary)
+        let mut output = parse_model_reply(&text, &self.canary)?;
+        output.actions = crate::parse::drop_unrequested_typing(goal, output.actions);
+        Ok(output)
     }
 
     pub fn canary(&self) -> &str {

@@ -14,16 +14,21 @@ mod mic;
 mod mic_win;
 mod stt;
 mod tts;
+mod vad;
 
 pub use endpoint::{classify_voice_endpoint, VoiceEndpoint};
 pub use http::LoopbackClient;
-pub use mic::{encode_wav, finish_capture, MicOutcome, Microphone, MockMicrophone, SAMPLE_RATE};
+pub use mic::{
+    encode_wav, finish_capture, is_filler, test_tone, transcribe_clip, MicOutcome, Microphone,
+    MockMicrophone, SAMPLE_RATE, SILENCE_FLOOR,
+};
 #[cfg(windows)]
 pub use mic_win::WaveMicrophone;
 pub use stt::{MockTranscriber, Transcriber, WhisperTranscriber};
 #[cfg(windows)]
 pub use tts::WindowsSpeaker;
-pub use tts::{HttpSpeaker, MockSpeaker, Speaker, TtsKind};
+pub use tts::{wav_duration, HttpSpeaker, MockSpeaker, Speaker, TtsKind, DEFAULT_KOKORO_VOICE};
+pub use vad::{frame_rms, pcm_level, speech_present, Level, Vad, VadConfig, VadEvent};
 
 use std::fmt;
 use std::path::Path;
@@ -38,6 +43,7 @@ pub enum VoiceError {
     RedirectBlocked,
     Transport,
     Speech,
+    Silence,
     Config,
 }
 
@@ -51,6 +57,7 @@ impl fmt::Display for VoiceError {
             }
             Self::Transport => "the local voice server did not answer",
             Self::Speech => "NisDive could not speak that reply",
+            Self::Silence => "NisDive did not hear any speech",
             Self::Config => "voice.json has a setting NisDive does not allow",
         };
         f.write_str(text)
@@ -73,6 +80,15 @@ pub struct VoiceConfig {
     pub tts: TtsKind,
     #[serde(default = "local_only_default")]
     pub local_only: bool,
+    /// Kokoro voice name, for example af_heart.
+    #[serde(default)]
+    pub tts_voice: String,
+    /// Frame RMS (16-bit scale) below which audio counts as silence. 0 keeps the default.
+    #[serde(default)]
+    pub silence_floor: u32,
+    /// Quiet that ends a hands-free utterance, in milliseconds. 0 keeps the default.
+    #[serde(default)]
+    pub end_silence_ms: u32,
 }
 
 fn default_stt() -> String {
@@ -87,6 +103,9 @@ impl Default for VoiceConfig {
             tts_url: String::new(),
             tts: TtsKind::Windows,
             local_only: true,
+            tts_voice: String::new(),
+            silence_floor: 0,
+            end_silence_ms: 0,
         }
     }
 }
@@ -116,6 +135,17 @@ pub fn load_voice_config(path: &Path) -> Result<Option<VoiceConfig>, String> {
         .map_err(|_| "voice.json has a setting NisDive does not allow".to_string())?;
     if config.v != 1 {
         return Err("voice.json version is not usable".into());
+    }
+    if config.tts_voice.len() > 40
+        || !config
+            .tts_voice
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+    {
+        return Err("voice.json tts_voice is not a voice name".into());
+    }
+    if config.silence_floor > 8_000 || config.end_silence_ms > 5_000 {
+        return Err("voice.json listening setting is out of range".into());
     }
     if config.local_only {
         if !config.stt_url.trim().is_empty() {

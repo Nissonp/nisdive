@@ -243,6 +243,7 @@ fn config_round_trip_does_not_rewrite_an_audit_file() {
         v: 1,
         show_hotkey: parse_hotkey("alt+shift+k").unwrap(),
         active_lane: LaneId::Projects,
+        hands_free: false,
     };
     let path = dir.join("config.json");
     save_config(&path, &config).unwrap();
@@ -385,4 +386,43 @@ fn skill_save_does_not_call_a_model() {
         other => panic!("skill save should stay local: {other:?}"),
     }
     let _ = fs::remove_dir_all(home);
+}
+
+#[test]
+fn spoken_open_and_handsfree_commands_are_local() {
+    use nisdive_schema::DesktopAction;
+    use nisdive_shell_core::{Effect, ShellState};
+    let mut state = ShellState::new(LaneId::Personal, "ctrl+space");
+    let step = state.on_command("Please open Notepad.");
+    match step.effect {
+        Effect::Request(nisdive_schema::PolicyRequest::Propose { action, .. }) => {
+            assert_eq!(action, DesktopAction::Open { target: "notepad.exe".into() });
+        }
+        other => panic!("expected a proposal, got {other:?}"),
+    }
+    assert_eq!(state.speech_hint.as_deref(), Some("Opening Notepad."));
+    let step = state.on_command("open youtube.com");
+    match step.effect {
+        Effect::Request(nisdive_schema::PolicyRequest::Propose { action, .. }) => {
+            assert_eq!(action, DesktopAction::Open { target: "https://www.youtube.com".into() });
+        }
+        other => panic!("expected a proposal, got {other:?}"),
+    }
+    let step = state.on_command("Scroll down.");
+    assert!(matches!(step.effect, Effect::Request(_)));
+    // Unknown names are not opened locally.
+    let step = state.on_command("open the quarterly report");
+    assert!(!matches!(step.effect, Effect::Request(nisdive_schema::PolicyRequest::Propose { .. })));
+    // A shell is never a local open.
+    let step = state.on_command("open powershell");
+    assert!(!matches!(step.effect, Effect::Request(nisdive_schema::PolicyRequest::Propose { .. })));
+
+    assert!(!state.handsfree);
+    state.on_command("handsfree on");
+    assert!(state.handsfree);
+    state.on_command("Hands-free off.");
+    assert!(!state.handsfree);
+    state.on_command("voice off");
+    state.on_command("handsfree on");
+    assert!(!state.handsfree);
 }
