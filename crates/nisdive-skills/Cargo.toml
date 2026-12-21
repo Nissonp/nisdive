@@ -1,0 +1,13 @@
+[package]
+name = "nisdive-skills"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+description = "Lane-scoped saved NisDive workflows. Replay does not call a model."
+
+[dependencies]
+nisdive-schema = { path = "../nisdive-schema" }
+serde = { workspace = true }
+serde_json = { workspace = true }

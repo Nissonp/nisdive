@@ -1,0 +1,173 @@
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::http::LoopbackClient;
+use crate::{clip_speech, VoiceError};
+
+pub trait Speaker: Send {
+    fn speak(&mut self, text: &str) -> Result<(), VoiceError>;
+    fn stop(&mut self);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TtsKind {
+    Piper,
+    Kokoro,
+    Windows,
+    Mock,
+}
+
+impl Default for TtsKind {
+    fn default() -> Self {
+        Self::Windows
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct MockSpeaker {
+    pub spoken: Vec<String>,
+    pub stopped: u32,
+    pub muted: bool,
+}
+
+impl Speaker for MockSpeaker {
+    fn speak(&mut self, text: &str) -> Result<(), VoiceError> {
+        if self.muted {
+            return Ok(());
+        }
+        let clipped = clip_speech(text);
+        if !clipped.trim().is_empty() {
+            self.spoken.push(clipped);
+        }
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        self.stopped = self.stopped.saturating_add(1);
+    }
+}
+
+pub struct HttpSpeaker {
+    kind: TtsKind,
+    url: String,
+    client: LoopbackClient,
+    pub last_audio: Vec<u8>,
+}
+
+impl HttpSpeaker {
+    pub fn new(kind: TtsKind, url: impl Into<String>, local_only: bool) -> Self {
+        Self {
+            kind,
+            url: url.into(),
+            client: LoopbackClient { local_only },
+            last_audio: Vec::new(),
+        }
+    }
+}
+
+impl Speaker for HttpSpeaker {
+    fn speak(&mut self, text: &str) -> Result<(), VoiceError> {
+        let clipped = clip_speech(text);
+        if clipped.trim().is_empty() {
+            return Ok(());
+        }
+        let (path, body) = match self.kind {
+            TtsKind::Kokoro => (
+                "/v1/audio/speech",
+                json!({"model": "kokoro", "input": clipped, "voice": "af_heart"}).to_string(),
+            ),
+            TtsKind::Piper | TtsKind::Mock | TtsKind::Windows => {
+                ("/", json!({"text": clipped}).to_string())
+            }
+        };
+        self.last_audio = self
+            .client
+            .post(&self.url, path, body.as_bytes(), "application/json")?;
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        self.last_audio.clear();
+    }
+}
+
+/// Built-in Windows voice. The reply text is written to a file and read by
+/// System.Speech. It is not interpolated into the PowerShell command.
+#[cfg(windows)]
+pub struct WindowsSpeaker {
+    child: Option<std::process::Child>,
+    file: std::path::PathBuf,
+}
+
+#[cfg(windows)]
+impl WindowsSpeaker {
+    pub fn new() -> Self {
+        Self {
+            child: None,
+            file: std::env::temp_dir().join("nisdive-speech.txt"),
+        }
+    }
+
+    fn stop_child(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Default for WindowsSpeaker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(windows)]
+impl Speaker for WindowsSpeaker {
+    fn speak(&mut self, text: &str) -> Result<(), VoiceError> {
+        self.stop_child();
+        let clipped = clip_speech(text);
+        if clipped.trim().is_empty() {
+            return Ok(());
+        }
+        std::fs::write(&self.file, clipped.as_bytes()).map_err(|_| VoiceError::Speech)?;
+        let path = ps_quote(&self.file.display().to_string());
+        let script = format!(
+            "Add-Type -AssemblyName System.Speech; $t = Get-Content -Raw -LiteralPath {path}; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Speak($t)"
+        );
+        let child = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .spawn()
+            .map_err(|_| VoiceError::Speech)?;
+        self.child = Some(child);
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        self.stop_child();
+    }
+}
+
+#[cfg(windows)]
+fn ps_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MockSpeaker, Speaker};
+
+    #[test]
+    fn mute_and_stop_do_not_keep_speaking() {
+        let mut speaker = MockSpeaker::default();
+        speaker.speak("hello").unwrap();
+        assert_eq!(speaker.spoken.len(), 1);
+        speaker.stop();
+        speaker.muted = true;
+        speaker.speak("again").unwrap();
+        assert_eq!(speaker.spoken.len(), 1);
+        assert_eq!(speaker.stopped, 1);
+    }
+}

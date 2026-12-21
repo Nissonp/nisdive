@@ -1,0 +1,29 @@
+[package]
+name = "nisdive-shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+description = "NisDive desktop shell: tray, command bar, hotkey, and kill switch"
+
+[[bin]]
+name = "nisdive"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "=0.29.1", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+fs2 = { workspace = true }
+global-hotkey = "=0.6.4"
+nisdive-overlay = { path = "../nisdive-overlay" }
+nisdive-perception = { path = "../nisdive-perception" }
+nisdive-planner = { path = "../nisdive-planner" }
+nisdive-schema = { path = "../nisdive-schema" }
+nisdive-shell-core = { path = "../nisdive-shell-core" }
+nisdive-skills = { path = "../nisdive-skills" }
+nisdive-voice = { path = "../nisdive-voice" }
+serde_json = { workspace = true }
+tray-icon = { version = "=0.19.3", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "=0.18.2"

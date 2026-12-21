@@ -1,0 +1,16 @@
+[package]
+name = "nisdive-shell-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+description = "NisDive command bar, kill switch, and lane commands. No model and no OS input."
+
+[dependencies]
+nisdive-schema = { path = "../nisdive-schema" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+nisdive-policy = { path = "../nisdive-policy" }

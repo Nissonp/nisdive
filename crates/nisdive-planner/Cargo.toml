@@ -1,0 +1,25 @@
+[package]
+name = "nisdive-planner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+description = "NisDive model planner, strict local-only egress, and encrypted key store"
+
+[dependencies]
+getrandom = { workspace = true }
+nisdive-perception = { path = "../nisdive-perception" }
+nisdive-schema = { path = "../nisdive-schema" }
+rustls = "=0.21.12"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+webpki-roots = "=0.25.4"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.52.0", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_Memory",
+] }

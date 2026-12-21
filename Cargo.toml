@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nisdive-schema",
+    "crates/nisdive-policy",
+    "crates/nisdive-policyd",
+    "crates/nisdive-perception",
+    "crates/nisdive-planner",
+    "crates/nisdive-voice",
+    "crates/nisdive-overlay",
+    "crates/nisdive-skills",
+    "crates/nisdive-shell-core",
+    "crates/nisdive-shell",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "UNLICENSED"
+publish = false
+rust-version = "1.83"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+getrandom = "0.2"
+libc = "0.2"
+fs2 = "0.4"
