@@ -38,6 +38,9 @@ pub struct ShellConfig {
     pub v: u8,
     pub show_hotkey: String,
     pub active_lane: LaneId,
+    /// Hands-free listening was on when NisDive last closed.
+    #[serde(default)]
+    pub hands_free: bool,
 }
 
 impl Default for ShellConfig {
@@ -46,6 +49,7 @@ impl Default for ShellConfig {
             v: 1,
             show_hotkey: DEFAULT_HOTKEY.into(),
             active_lane: LaneId::Personal,
+            hands_free: false,
         }
     }
 }

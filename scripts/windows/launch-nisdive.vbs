@@ -23,10 +23,17 @@ If Not PortOpen(8080) Then
   End If
 End If
 
-' Local neural voice (Piper, en_US-lessac-high) on 127.0.0.1:8082
+' Local neural voice on 127.0.0.1:8082. Kokoro (af_heart) when its venv and model
+' are installed under tts\kokoro; the Kokoro server itself falls back to Piper if
+' the model cannot load. Piper alone when Kokoro is not installed.
 If Not PortOpen(8082) Then
-  pyw = FindPythonw()
-  If fso.FileExists(root & "\tts\piper-tts-server.py") Then
+  Dim kokoroPyw
+  kokoroPyw = root & "\tts\kokoro\venv\Scripts\pythonw.exe"
+  If fso.FileExists(kokoroPyw) And fso.FileExists(root & "\tts\kokoro\kokoro-v1.0.onnx") And fso.FileExists(root & "\tts\kokoro-tts-server.py") Then
+    sh.CurrentDirectory = root & "\tts"
+    sh.Run """" & kokoroPyw & """ """ & root & "\tts\kokoro-tts-server.py""", 0, False
+  ElseIf fso.FileExists(root & "\tts\piper-tts-server.py") Then
+    pyw = FindPythonw()
     sh.CurrentDirectory = root & "\tts"
     sh.Run """" & pyw & """ """ & root & "\tts\piper-tts-server.py""", 0, False
   End If

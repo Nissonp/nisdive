@@ -53,19 +53,32 @@ A payment, send, delete, settings change, or unnamed click asks for a physical c
 
 Voice starts off. `voice on`, then hold **Ctrl+Shift+Space** or press **Talk** in the bar. NisDive records 16 kHz mono audio from the PC microphone and, on release or a second tap, posts that WAV to the loopback Whisper server. `ptt` with no words is the same toggle. `ptt scroll up` skips the microphone and uses those words. Either path is still a command: it cannot type or satisfy a confirmation code. `mute` skips spoken replies. Esc stops the recording and any speech immediately, and it does not send the audio.
 
+NisDive always records from the **current Windows default microphone** (the waveIn `WAVE_MAPPER`). Plug in or connect a headset and make it the default input, and the next recording uses it; nothing is pinned to one device and NisDive does not need a restart. Replies play on the current default output.
+
+Near-silent clips never reach Whisper. NisDive measures each clip in 20 ms frames and drops it when there is no real speech (the floor is 300 RMS on the 16-bit scale; `silence_floor` in `voice.json` changes it). The Whisper bridge applies the same gate, raises quiet speech before transcription, and drops the filler phrases Whisper invents on noise ("Thank you.", "[BLANK_AUDIO]").
+
+### Hands-free
+
+Press **Hands-Free** in the window, or type or say `handsfree on`. NisDive then listens continuously: it waits for you to start talking, waits for a natural pause (about 1.1 s, so a breath mid-sentence does not cut you off; `end_silence_ms` in `voice.json` changes it), transcribes locally, answers or acts, speaks the reply, and listens again. The microphone is closed while NisDive speaks and for 350 ms afterwards, so it never hears itself. `handsfree off`, the button, `stop`, or Esc turns it off. Ctrl+Shift+Space still works; while hands-free is on it takes the microphone for one push-to-talk utterance. A confirmation code still has to be typed.
+
+### What NisDive says
+
+With a planner configured, a sentence is either conversation or a desktop task. "Hey, what's up?" gets a short spoken answer and no desktop action. "Open Notepad", "open calculator", "open chrome", or "open youtube.com" opens the app or site through the policy-checked `open` action (shells, terminals, and script files are refused). Common app and site names are recognized locally without calling the model. Spoken output is only the reply or a short confirmation such as "Opening Notepad."; the window log keeps the full observation, plan, policy decision, and audit lines.
+
 Spoken replies use the Windows voice (`System.Speech`) when `voice.json` is absent. On Windows the default speech-to-text address is `http://127.0.0.1:8080`. To name it yourself, create `%APPDATA%\nisdive\voice.json`:
 
 ```json
 {
   "v": 1,
   "stt_url": "http://127.0.0.1:8080",
-  "tts": "windows",
-  "tts_url": "",
+  "tts": "kokoro",
+  "tts_url": "http://127.0.0.1:8082",
+  "tts_voice": "af_heart",
   "local_only": true
 }
 ```
 
-Start whisper.cpp on that address. NisDive posts the WAV to `/inference` and reads `text`. `tts` may be `windows`, `piper`, `kokoro`, or `mock`. Piper posts `{"text":"..."}` to `tts_url`. Kokoro posts to `/v1/audio/speech` on `tts_url`. Both URLs must be `http://` on `127.0.0.1`, `localhost`, or `::1`. A public host, an `https` URL, a redirect, and a fallback key are refused. The spoken reply never includes the confirmation code.
+Start whisper.cpp on that address. NisDive posts the WAV to `/inference` and reads `text`. `tts` may be `windows`, `piper`, `kokoro`, or `mock`. Piper posts `{"text":"..."}` to `tts_url`. Kokoro posts `{"input":"...","voice":"af_heart"}` to `/v1/audio/speech` on `tts_url` (`tts_voice` picks the voice). `scripts/windows/kokoro-tts-server.py` serves that endpoint with `kokoro-onnx` (Python 3.12 venv in `tts\kokoro\venv`, model files `kokoro-v1.0.onnx` and `voices-v1.0.bin` in `tts\kokoro`), warms the model up at start, and falls back to the Piper server script beside it if Kokoro cannot load. Both URLs must be `http://` on `127.0.0.1`, `localhost`, or `::1`. A public host, an `https` URL, a redirect, and a fallback key are refused. The spoken reply never includes the confirmation code.
 
 ## Saved skills and guide mode
 

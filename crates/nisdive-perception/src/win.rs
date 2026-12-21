@@ -113,8 +113,25 @@ fn capture(target: CaptureTarget) -> Result<CapturedDesktop, String> {
         return Err("frame_bounds".into());
     }
     let rgba = blit(origin_x, origin_y, width, height)?;
-    let windows = top_windows();
+    let mut windows = top_windows();
     let focused = unsafe { GetForegroundWindow() };
+    // Some foreground windows (for example a Windows notification toast) are not
+    // returned by EnumWindows. Without this, the focused window is missing from the
+    // list, the foreground falls back to an unrelated window, and the policy check
+    // refuses every action with target_changed.
+    if focused.0 != 0 && !windows.iter().any(|window| window.id == focused.0 as usize as u64) {
+        if let Some(window) = describe(focused) {
+            windows.insert(
+                0,
+                WindowShot {
+                    id: focused.0 as usize as u64,
+                    process: window.process,
+                    title: window.title,
+                    bounds: window.bounds,
+                },
+            );
+        }
+    }
     let mut elements = Vec::new();
     if let Some(window) = windows.iter().find(|window| Some(window.id) == focused_id(focused)) {
         elements = read_tree(HWND(window.id as isize));

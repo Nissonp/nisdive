@@ -7,7 +7,7 @@ use fs2::FileExt;
 use nisdive_overlay::{plan_overlay, GuideInput, GuideOverlay, Mark, MockOverlay, ScreenRect};
 use nisdive_perception::{action_context, CaptureTarget, ForegroundHint, HostDesktop, Observation};
 use nisdive_planner::load_planner_config;
-use nisdive_planner::{open_home_store, Planner, PlannerConfig, SocketTransport};
+use nisdive_planner::{open_home_store, Planner, PlannerConfig, SocketTransport, Turn};
 use nisdive_schema::{ActionContext, DesktopAction, LaneId, PolicyRequest, PolicyResponse};
 use nisdive_shell_core::{
     load_config, policy_spawn_plan, policyd_next_to, save_config, DesktopSnap, Effect,
@@ -15,10 +15,62 @@ use nisdive_shell_core::{
 };
 use nisdive_skills::{list_skills, load_skill, save_skill};
 use nisdive_voice::{
-    clip_speech, finish_capture, load_voice_config, HttpSpeaker, MicOutcome, Microphone,
-    MockMicrophone, MockSpeaker, MockTranscriber, Speaker, Transcriber, TtsKind, VoiceConfig,
-    WhisperTranscriber,
+    clip_speech, encode_wav, finish_capture, load_voice_config, transcribe_clip, HttpSpeaker,
+    MicOutcome, Microphone, MockMicrophone, MockSpeaker, MockTranscriber, Speaker, Transcriber,
+    TtsKind, Vad, VadConfig, VadEvent, VoiceConfig, VoiceError, WhisperTranscriber,
+    SILENCE_FLOOR,
 };
+
+/// Quiet gap after NisDive stops talking before hands-free listens again, so
+/// the tail of its own voice and the room echo are never heard as a command.
+const SPEECH_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(350);
+/// How often hands-free checks whether Windows switched the default microphone.
+const DEVICE_CHECK: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandsFreeStatus {
+    Off,
+    Listening,
+    Hearing,
+    Thinking,
+    Speaking,
+}
+
+impl HandsFreeStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Hands-free is off",
+            Self::Listening => "Listening…",
+            Self::Hearing => "Hearing you…",
+            Self::Thinking => "Thinking…",
+            Self::Speaking => "Speaking (microphone paused)",
+        }
+    }
+}
+
+struct HandsFree {
+    monitoring: bool,
+    vad: Vad,
+    resume_after: Option<std::time::Instant>,
+    pending: Option<Vec<u8>>,
+    device: Option<String>,
+    device_checked: std::time::Instant,
+    status: HandsFreeStatus,
+}
+
+impl HandsFree {
+    fn new(cfg: VadConfig) -> Self {
+        Self {
+            monitoring: false,
+            vad: Vad::new(cfg),
+            resume_after: None,
+            pending: None,
+            device: None,
+            device_checked: std::time::Instant::now(),
+            status: HandsFreeStatus::Off,
+        }
+    }
+}
 
 const PROXY_VARS: &[&str] = &[
     "http_proxy",
@@ -37,6 +89,8 @@ pub struct Outcome {
     pub text: String,
     pub confirmation_code: Option<String>,
     pub quit: bool,
+    /// What NisDive said out loud for this result (empty when nothing).
+    pub spoken: String,
 }
 
 pub struct Session {
@@ -59,6 +113,12 @@ pub struct Session {
     /// Set when Ctrl+Shift+Space was tapped instead of held: keep listening
     /// until the next press ends it.
     tap_latched: bool,
+    hands_free: HandsFree,
+    silence_floor: f32,
+    /// Sentence to say out loud for the current command (a planner reply).
+    say: Option<String>,
+    /// Recent exchanges, so a follow-up question has context.
+    history: Vec<Turn>,
     _lock: File,
 }
 
@@ -87,8 +147,20 @@ impl Session {
         let planner = load_planner_config(&home.join("planner.json"))?;
         let voice = load_voice_config(&home.join("voice.json"))?;
         let (transcriber, speaker, mic) = voice_backends(voice.as_ref());
+        let mut vad = VadConfig::default();
+        let mut silence_floor = SILENCE_FLOOR;
+        if let Some(item) = voice.as_ref() {
+            if item.silence_floor > 0 {
+                silence_floor = item.silence_floor as f32;
+                vad.floor = silence_floor;
+            }
+            if item.end_silence_ms > 0 {
+                vad.end_silence_ms = item.end_silence_ms.max(400);
+            }
+        }
         let mut state = ShellState::new(config.active_lane, config.show_hotkey.clone());
         state.set_planner_armed(planner.is_some());
+        state.handsfree = config.hands_free;
         let world = HostDesktop::system();
         Ok(Self {
             state,
@@ -108,6 +180,10 @@ impl Session {
             show_numbers: false,
             listen_started: None,
             tap_latched: false,
+            hands_free: HandsFree::new(vad),
+            silence_floor,
+            say: None,
+            history: Vec::new(),
             _lock: lock,
         })
     }
@@ -121,9 +197,9 @@ impl Session {
         }
         self.refresh_desktop();
         let step = self.state.on_command(line);
-        let outcome = self.drive(step);
+        let mut outcome = self.drive(step);
         self.sync_guide(line);
-        self.speak_reply(&outcome.text);
+        outcome.spoken = self.speak_reply(&outcome.text);
         outcome
     }
 
@@ -132,12 +208,12 @@ impl Session {
             // Second tap after a quick tap: this press ends the recording.
             self.tap_latched = false;
             self.speaker.stop();
-            let outcome = self.finish_listen(false);
-            self.speak_reply(&outcome.text);
+            let mut outcome = self.finish_listen(false);
+            outcome.spoken = self.speak_reply(&outcome.text);
             return outcome;
         }
-        let outcome = self.begin_listen();
-        self.speak_reply(&outcome.text);
+        let mut outcome = self.begin_listen();
+        outcome.spoken = self.speak_reply(&outcome.text);
         outcome
     }
 
@@ -160,19 +236,19 @@ impl Session {
         }
         self.listen_started = None;
         self.speaker.stop();
-        let outcome = self.finish_listen(false);
-        self.speak_reply(&outcome.text);
+        let mut outcome = self.finish_listen(false);
+        outcome.spoken = self.speak_reply(&outcome.text);
         outcome
     }
 
     pub fn talk_toggle(&mut self) -> Outcome {
-        let outcome = if self.state.listening {
+        let mut outcome = if self.state.listening {
             self.speaker.stop();
             self.finish_listen(false)
         } else {
             self.begin_listen()
         };
-        self.speak_reply(&outcome.text);
+        outcome.spoken = self.speak_reply(&outcome.text);
         outcome
     }
 
@@ -187,6 +263,9 @@ impl Session {
             self.mic.cancel();
             self.state.listening = false;
         }
+        // Esc is the kill switch: it also ends hands-free listening.
+        self.state.handsfree = false;
+        self.stop_hands_free();
         self.listen_started = None;
         self.tap_latched = false;
         self.state.guide = false;
@@ -305,14 +384,30 @@ impl Session {
                 return self.pack(lines.join("\n"), None, false);
             }
         };
-        let actions = match planner.plan(&goal, &view) {
-            Ok(actions) => actions,
+        let output = match planner.plan_reply(&goal, &view, &self.history) {
+            Ok(output) => output,
             Err(err) => {
                 self.state.working = false;
-                lines.push(err.to_string());
+                lines.push(format!("NisDive could not plan that: {err}."));
                 return self.pack(lines.join("\n"), None, false);
             }
         };
+        let reply = output.reply;
+        let actions = output.actions;
+        if !reply.is_empty() {
+            self.remember_turn(&goal, &reply);
+        }
+        if actions.is_empty() && !reply.is_empty() {
+            self.state.working = false;
+            lines.push(format!("NisDive: {reply}"));
+            lines.push("No desktop action was needed.".into());
+            self.say = Some(reply);
+            return self.pack(lines.join("\n"), None, false);
+        }
+        if !reply.is_empty() {
+            lines.push(format!("NisDive: {reply}"));
+            self.say = Some(reply);
+        }
         if actions.is_empty() {
             self.state.working = false;
             lines.push("The planner returned no actions.".into());
@@ -577,6 +672,8 @@ impl Session {
             return self.pack(String::new(), None, false);
         }
         self.speaker.stop();
+        // Push-to-talk takes the microphone from hands-free for one utterance.
+        self.stop_hands_free();
         match self.mic.start() {
             Ok(()) => {
                 self.state.listening = true;
@@ -599,9 +696,14 @@ impl Session {
         match finish_capture(self.mic.as_mut(), self.transcriber.as_mut(), cancel) {
             Ok(MicOutcome::Cancelled) => self.pack("Microphone stopped.".into(), None, false),
             Ok(MicOutcome::Listening) => self.pack(String::new(), None, false),
-            Ok(MicOutcome::Transcript(heard)) => {
-                let step = VoiceIngress::hear(&mut self.state, &heard);
-                self.drive(step)
+            Ok(MicOutcome::Transcript(heard)) => self.act_on_speech(&heard),
+            Err(VoiceError::Silence) => {
+                self.say = Some("Sorry, I didn't catch that.".into());
+                self.pack(
+                    "NisDive did not hear any speech, so nothing was sent to Whisper.".into(),
+                    None,
+                    false,
+                )
             }
             Err(_) => self.pack(
                 "The local speech engine has no transcript.".into(),
@@ -609,6 +711,184 @@ impl Session {
                 false,
             ),
         }
+    }
+
+    /// Run a transcript as a command. The log shows what was heard; the
+    /// spoken reply is computed before the "You said" line is added.
+    fn act_on_speech(&mut self, heard: &str) -> Outcome {
+        self.refresh_desktop();
+        let step = VoiceIngress::hear(&mut self.state, heard);
+        let mut outcome = self.drive(step);
+        self.sync_guide(heard);
+        outcome.text = if outcome.text.is_empty() {
+            format!("You said: \"{heard}\"")
+        } else {
+            format!("You said: \"{heard}\"\n{}", outcome.text)
+        };
+        outcome
+    }
+
+    fn remember_turn(&mut self, user: &str, reply: &str) {
+        self.history.push(Turn {
+            user: user.chars().take(300).collect(),
+            reply: reply.chars().take(300).collect(),
+        });
+        if self.history.len() > 6 {
+            self.history.remove(0);
+        }
+    }
+
+    pub fn hands_free_on(&self) -> bool {
+        self.state.handsfree
+    }
+
+    pub fn hands_free_status(&self) -> HandsFreeStatus {
+        if !self.state.handsfree {
+            HandsFreeStatus::Off
+        } else {
+            self.hands_free.status
+        }
+    }
+
+    pub fn microphone_name(&self) -> Option<&str> {
+        self.hands_free.device.as_deref()
+    }
+
+    fn stop_hands_free(&mut self) {
+        if self.hands_free.monitoring {
+            self.mic.cancel();
+            self.hands_free.monitoring = false;
+        }
+        self.hands_free.vad.reset();
+        self.hands_free.pending = None;
+        self.hands_free.resume_after = None;
+        self.hands_free.status = HandsFreeStatus::Off;
+    }
+
+    /// Hands-free loop step. The window calls this every frame.
+    ///
+    /// Listens on the current Windows default microphone, waits for a natural
+    /// pause, transcribes locally, acts or answers, speaks, then listens again.
+    /// The microphone is closed while NisDive speaks and for a short cooldown.
+    pub fn hands_free_tick(&mut self) -> Option<Outcome> {
+        use std::time::Instant;
+        if !self.state.handsfree || !self.state.voice_enabled {
+            if self.hands_free.monitoring || self.hands_free.status != HandsFreeStatus::Off {
+                self.stop_hands_free();
+            }
+            return None;
+        }
+        if self.state.listening || self.state.pending.is_some() {
+            // Push-to-talk owns the microphone, or a typed confirmation is waiting.
+            if self.hands_free.monitoring {
+                self.mic.cancel();
+                self.hands_free.monitoring = false;
+                self.hands_free.vad.reset();
+            }
+            return None;
+        }
+        if let Some(pcm) = self.hands_free.pending.take() {
+            let wav = encode_wav(&pcm);
+            let floor = self.silence_floor;
+            return match transcribe_clip(&wav, self.transcriber.as_mut(), floor) {
+                Ok(MicOutcome::Transcript(heard)) => {
+                    let mut outcome = self.act_on_speech(&heard);
+                    outcome.spoken = self.speak_reply(&outcome.text);
+                    self.hands_free.status = HandsFreeStatus::Speaking;
+                    self.hands_free.resume_after = Some(Instant::now() + SPEECH_COOLDOWN);
+                    let _ = self.persist();
+                    Some(outcome)
+                }
+                Ok(_) | Err(VoiceError::Silence) => {
+                    // Background noise or a filler phrase: ignore it quietly.
+                    self.hands_free.status = HandsFreeStatus::Listening;
+                    None
+                }
+                Err(_) => {
+                    self.hands_free.status = HandsFreeStatus::Listening;
+                    Some(self.pack(
+                        "Hands-free heard you, but the local speech engine did not answer.".into(),
+                        None,
+                        false,
+                    ))
+                }
+            };
+        }
+        if self.speaker.busy() {
+            if self.hands_free.monitoring {
+                self.mic.cancel();
+                self.hands_free.monitoring = false;
+                self.hands_free.vad.reset();
+            }
+            self.hands_free.status = HandsFreeStatus::Speaking;
+            self.hands_free.resume_after = Some(Instant::now() + SPEECH_COOLDOWN);
+            return None;
+        }
+        if let Some(at) = self.hands_free.resume_after {
+            if Instant::now() < at {
+                return None;
+            }
+            self.hands_free.resume_after = None;
+        }
+        let mut note = None;
+        if !self.hands_free.monitoring {
+            match self.mic.start() {
+                Ok(()) => {
+                    self.hands_free.monitoring = true;
+                    self.hands_free.vad.reset();
+                    self.hands_free.status = HandsFreeStatus::Listening;
+                    self.hands_free.device_checked = Instant::now();
+                    let name = self.mic.device_name();
+                    if name != self.hands_free.device {
+                        if let Some(name) = name.as_deref() {
+                            note = Some(format!("Hands-free microphone: {name}"));
+                        }
+                        self.hands_free.device = name;
+                    }
+                }
+                Err(_) => {
+                    self.state.handsfree = false;
+                    self.stop_hands_free();
+                    let _ = self.persist();
+                    return Some(self.pack(
+                        "Hands-free stopped: no microphone is available. Connect one and turn hands-free on again."
+                            .into(),
+                        None,
+                        false,
+                    ));
+                }
+            }
+        } else if self.hands_free.device_checked.elapsed() >= DEVICE_CHECK
+            && !self.hands_free.vad.busy()
+        {
+            self.hands_free.device_checked = Instant::now();
+            let name = self.mic.device_name();
+            if name.is_some() && name != self.hands_free.device {
+                // Windows switched the default microphone (headset connected or
+                // removed). Reopen on the new default next frame.
+                self.mic.cancel();
+                self.hands_free.monitoring = false;
+                self.hands_free.vad.reset();
+                return None;
+            }
+        }
+        let pcm = self.mic.take_live();
+        match self.hands_free.vad.push(&pcm) {
+            VadEvent::SpeechStarted => self.hands_free.status = HandsFreeStatus::Hearing,
+            VadEvent::Utterance(utterance) => {
+                // Close the microphone while NisDive thinks and answers.
+                self.mic.cancel();
+                self.hands_free.monitoring = false;
+                self.hands_free.pending = Some(utterance);
+                self.hands_free.status = HandsFreeStatus::Thinking;
+            }
+            VadEvent::Quiet => {
+                if !self.hands_free.vad.busy() {
+                    self.hands_free.status = HandsFreeStatus::Listening;
+                }
+            }
+        }
+        note.map(|text| self.pack(text, None, false))
     }
 
     fn sync_guide(&mut self, line: &str) {
@@ -642,11 +922,12 @@ impl Session {
         }
     }
 
-    fn speak_reply(&mut self, text: &str) {
+    fn speak_reply(&mut self, text: &str) -> String {
+        let concise = self.spoken_text(text);
         if !self.state.voice_enabled || self.state.muted {
-            return;
+            return String::new();
         }
-        let mut spoken = text.to_string();
+        let mut spoken = concise;
         if let Some(token) = self
             .state
             .pending
@@ -657,9 +938,18 @@ impl Session {
         }
         let spoken = clip_speech(&spoken);
         if spoken.is_empty() {
-            return;
+            return spoken;
         }
         let _ = self.speaker.speak(&spoken);
+        spoken
+    }
+
+    /// What to say out loud. The log keeps every technical line; speech gets
+    /// only the natural reply or a short confirmation.
+    fn spoken_text(&mut self, text: &str) -> String {
+        let say = self.say.take();
+        let hint = self.state.speech_hint.take();
+        spoken_summary(text, say.or(hint))
     }
 
     fn pack(&mut self, mut text: String, code: Option<String>, quit: bool) -> Outcome {
@@ -673,6 +963,7 @@ impl Session {
             text,
             confirmation_code: code,
             quit,
+            spoken: String::new(),
         }
     }
 
@@ -681,6 +972,7 @@ impl Session {
             v: 1,
             show_hotkey: self.state.hotkey.clone(),
             active_lane: self.state.lane,
+            hands_free: self.state.handsfree,
         };
         if config != self.saved {
             save_config(&self.config_path, &config)?;
@@ -703,7 +995,10 @@ fn voice_backends(
     let speaker: Box<dyn Speaker> = match config.map(|item| item.tts) {
         Some(TtsKind::Piper) | Some(TtsKind::Kokoro) => {
             let item = config.expect("tts kind came from a config");
-            Box::new(HttpSpeaker::new(item.tts, item.tts_url.clone(), local_only))
+            Box::new(
+                HttpSpeaker::new(item.tts, item.tts_url.clone(), local_only)
+                    .with_voice(&item.tts_voice),
+            )
         }
         Some(TtsKind::Mock) => Box::new(MockSpeaker::default()),
         _ => platform_speaker(),
@@ -792,6 +1087,92 @@ fn platform_speaker() -> Box<dyn Speaker> {
     #[cfg(not(windows))]
     {
         Box::new(MockSpeaker::default())
+    }
+}
+
+/// Lines that belong in the log but should not be read out loud.
+fn technical_line(line: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "Observed and redacted",
+        "Planned ",
+        "audit:",
+        "verified:",
+        "Allowed (",
+        "Confirmed.",
+        "You said:",
+        "NisDive:",
+        "Listening.",
+        "No desktop action was needed.",
+        "The planner returned no actions.",
+        "Recorded.",
+        "phase:",
+        "lane:",
+        "kill switch:",
+        "policy epoch:",
+        "pending approval:",
+        "audit entries:",
+        "network seal:",
+        "dispatch:",
+        "hotkey:",
+        "Hands-free microphone:",
+    ];
+    let trimmed = line.trim();
+    trimmed.is_empty() || PREFIXES.iter().any(|prefix| trimmed.starts_with(prefix))
+}
+
+fn failed_line(line: &str) -> bool {
+    [
+        "Denied",
+        "blocked",
+        "aborted",
+        "did not send",
+        "could not",
+        "did not answer",
+        "not allowed",
+        "Stopped for",
+        "no shell",
+    ]
+    .iter()
+    .any(|word| line.contains(word))
+}
+
+/// Concise spoken form of a command result.
+pub(crate) fn spoken_summary(text: &str, preferred: Option<String>) -> String {
+    if text.contains("Physical confirmation required") {
+        return "That needs your confirmation. Type the code shown in NisDive.".into();
+    }
+    if text.lines().next() == Some("NisDive") && text.contains("kill switch: armed") {
+        return "NisDive is ready.".into();
+    }
+    let failures: Vec<&str> = text
+        .lines()
+        .filter(|line| !technical_line(line) && failed_line(line))
+        .collect();
+    if !failures.is_empty() {
+        return clip_sentences(&failures.join(" "), 240);
+    }
+    if let Some(preferred) = preferred.filter(|line| !line.trim().is_empty()) {
+        return clip_sentences(&preferred, 400);
+    }
+    let rest: Vec<&str> = text.lines().filter(|line| !technical_line(line)).collect();
+    if rest.is_empty() {
+        if text.contains("performed the action") {
+            return "Done.".into();
+        }
+        return String::new();
+    }
+    clip_sentences(&rest.join(" "), 240)
+}
+
+fn clip_sentences(text: &str, max: usize) -> String {
+    let text = text.trim();
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(max).collect();
+    match cut.rfind(['.', '!', '?']) {
+        Some(end) if end > 20 => cut[..=end].to_string(),
+        _ => cut,
     }
 }
 
@@ -924,5 +1305,30 @@ impl Drop for PolicyClient {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::spoken_summary;
+
+    #[test]
+    fn speech_is_the_reply_not_the_audit_trail() {
+        let run = "Observed and redacted the screen (3840x1080, redacted regions: 0).\nPlanned 1 action(s).\nNisDive: Scrolling down.\nAllowed (Standard). The policy process performed the action.\nverified: the redacted screen changed\naudit: the policy process appended the decision to this lane's log.";
+        assert_eq!(spoken_summary(run, Some("Scrolling down.".into())), "Scrolling down.");
+        assert_eq!(spoken_summary(run, None), "Done.");
+        let chat = "Observed and redacted the screen (1x1, redacted regions: 0).\nNisDive: Not much! What can I do for you?\nNo desktop action was needed.";
+        assert_eq!(
+            spoken_summary(chat, Some("Not much! What can I do for you?".into())),
+            "Not much! What can I do for you?"
+        );
+        let denied = "Planned 1 action(s).\nThe window changed before the action, so NisDive did not send it.";
+        assert_eq!(
+            spoken_summary(denied, Some("Opening Notepad.".into())),
+            "The window changed before the action, so NisDive did not send it."
+        );
+        assert_eq!(spoken_summary("Listening. Release Ctrl+Shift+Space, tap Talk again, or press Esc.", None), "");
+        let status = "NisDive\nphase: 7\nlane: personal\nkill switch: armed";
+        assert_eq!(spoken_summary(status, None), "NisDive is ready.");
     }
 }

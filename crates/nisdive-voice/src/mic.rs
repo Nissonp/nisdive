@@ -5,7 +5,10 @@
 //! never open a socket unless a caller passes the bytes to the loopback
 //! transcriber.
 
+use std::collections::VecDeque;
+
 use crate::stt::Transcriber;
+use crate::vad::speech_present;
 use crate::VoiceError;
 
 pub const SAMPLE_RATE: u32 = 16_000;
@@ -15,7 +18,19 @@ pub trait Microphone: Send {
     fn stop(&mut self) -> Result<Vec<u8>, VoiceError>;
     fn cancel(&mut self);
     fn is_recording(&self) -> bool;
+    /// PCM captured since the last call, for live speech detection. Devices
+    /// that cannot stream return nothing and still work for push-to-talk.
+    fn take_live(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
+    /// Name of the input device Windows routes the default microphone to right now.
+    fn device_name(&self) -> Option<String> {
+        None
+    }
 }
+
+/// Frame RMS (16-bit scale) under which a clip counts as silence.
+pub const SILENCE_FLOOR: f32 = 300.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MicOutcome {
@@ -41,14 +56,62 @@ pub fn finish_capture(
         return Err(VoiceError::Speech);
     }
     let wav = mic.stop()?;
+    transcribe_clip(&wav, ear, SILENCE_FLOOR)
+}
+
+/// Gate a WAV clip for silence, then transcribe it.
+///
+/// A near-silent clip returns [VoiceError::Silence] without calling the
+/// transcriber, so Whisper never invents words from room noise.
+pub fn transcribe_clip(
+    wav: &[u8],
+    ear: &mut dyn Transcriber,
+    floor: f32,
+) -> Result<MicOutcome, VoiceError> {
     if wav.len() < 44 || &wav[..4] != b"RIFF" {
         return Err(VoiceError::Speech);
     }
-    let text = ear.transcribe(&wav)?.trim().to_string();
-    if text.is_empty() {
-        return Err(VoiceError::Speech);
+    if !speech_present(&wav[44..], floor) {
+        return Err(VoiceError::Silence);
+    }
+    let text = ear.transcribe(wav)?.trim().to_string();
+    if text.is_empty() || is_filler(&text) {
+        return Err(VoiceError::Silence);
     }
     Ok(MicOutcome::Transcript(text))
+}
+
+/// Phrases Whisper is known to invent on noise or silence.
+pub fn is_filler(text: &str) -> bool {
+    let folded: String = text
+        .chars()
+        .filter(|ch| ch.is_alphanumeric() || ch.is_whitespace())
+        .collect::<String>()
+        .to_lowercase();
+    let folded = folded.split_whitespace().collect::<Vec<_>>().join(" ");
+    if folded.is_empty() {
+        return true;
+    }
+    if text.trim_start().starts_with('[') || text.trim_start().starts_with('(') {
+        return true;
+    }
+    matches!(
+        folded.as_str(),
+        "you"
+            | "thank you"
+            | "thanks"
+            | "thanks for watching"
+            | "thank you for watching"
+            | "thank you so much for watching"
+            | "please subscribe"
+            | "bye"
+            | "uh"
+            | "um"
+            | "hmm"
+            | "blank audio"
+            | "silence"
+            | "music"
+    )
 }
 
 pub fn encode_wav(pcm_s16le: &[u8]) -> Vec<u8> {
@@ -81,21 +144,32 @@ pub struct MockMicrophone {
     pub cancelled: u32,
     pub pcm: Vec<u8>,
     pub last_wav: Vec<u8>,
+    /// Chunks handed out by take_live while recording.
+    pub live: VecDeque<Vec<u8>>,
+}
+
+/// Half a second of a 220 Hz tone: loud enough to pass the silence gate.
+pub fn test_tone(ms: u32, amplitude: f32) -> Vec<u8> {
+    let count = (SAMPLE_RATE * ms / 1000) as usize;
+    let mut pcm = Vec::with_capacity(count * 2);
+    for index in 0..count {
+        let t = index as f32 / SAMPLE_RATE as f32;
+        let sample = (amplitude * (2.0 * std::f32::consts::PI * 220.0 * t).sin()) as i16;
+        pcm.extend_from_slice(&sample.to_le_bytes());
+    }
+    pcm
 }
 
 impl Default for MockMicrophone {
     fn default() -> Self {
-        let mut pcm = Vec::new();
-        for index in 0..160u16 {
-            pcm.extend_from_slice(&(index.wrapping_mul(16)).to_le_bytes());
-        }
         Self {
             recording: false,
             started: 0,
             stopped: 0,
             cancelled: 0,
-            pcm,
+            pcm: test_tone(500, 6_000.0),
             last_wav: Vec::new(),
+            live: VecDeque::new(),
         }
     }
 }
@@ -130,6 +204,17 @@ impl Microphone for MockMicrophone {
 
     fn is_recording(&self) -> bool {
         self.recording
+    }
+
+    fn take_live(&mut self) -> Vec<u8> {
+        if !self.recording {
+            return Vec::new();
+        }
+        self.live.pop_front().unwrap_or_default()
+    }
+
+    fn device_name(&self) -> Option<String> {
+        Some("Mock microphone".into())
     }
 }
 
@@ -187,6 +272,26 @@ mod tests {
         assert!(!mic.is_recording());
         assert_eq!(mic.cancelled, 1);
         assert_eq!(ear.calls, 1);
+    }
+
+    #[test]
+    fn silent_clips_never_reach_the_transcriber() {
+        let mut mic = MockMicrophone::default();
+        mic.pcm = vec![0u8; 16_000 * 2];
+        mic.start().unwrap();
+        let mut ear = MockTranscriber::new(["Thank you."]);
+        let err = finish_capture(&mut mic, &mut ear, false).unwrap_err();
+        assert_eq!(err, VoiceError::Silence);
+        assert_eq!(ear.calls, 0);
+
+        let mut mic = MockMicrophone::default();
+        mic.start().unwrap();
+        let mut ear = MockTranscriber::new(["Thank you."]);
+        let err = finish_capture(&mut mic, &mut ear, false).unwrap_err();
+        assert_eq!(err, VoiceError::Silence);
+        assert!(super::is_filler("[BLANK_AUDIO]"));
+        assert!(!super::is_filler("Hey, what's up?"));
+        assert!(!super::is_filler("Open Notepad."));
     }
 
     #[test]

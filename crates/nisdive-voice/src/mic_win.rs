@@ -1,5 +1,10 @@
 //! Windows microphone via waveIn. 16 kHz, mono, 16-bit.
 //!
+//! The device is always WAVE_MAPPER, which Windows routes to whatever the
+//! default recording device is when capture starts (a Bluetooth or USB
+//! headset as soon as it connects), and Windows moves an open WAVE_MAPPER
+//! stream when the default changes. Nothing is pinned to one device.
+//!
 //! The capture thread owns the device. `stop` returns WAV bytes. `cancel`
 //! discards them. No audio leaves this module except those bytes.
 
@@ -11,9 +16,9 @@ use std::time::Duration;
 
 use windows::core::PSTR;
 use windows::Win32::Media::Audio::{
-    waveInAddBuffer, waveInClose, waveInGetNumDevs, waveInOpen, waveInPrepareHeader, waveInReset,
-    waveInStart, waveInStop, waveInUnprepareHeader, CALLBACK_NULL, HWAVEIN, WAVEFORMATEX, WAVEHDR,
-    WAVE_MAPPER, WHDR_DONE,
+    waveInAddBuffer, waveInClose, waveInGetDevCapsW, waveInGetNumDevs, waveInMessage, waveInOpen,
+    waveInPrepareHeader, waveInReset, waveInStart, waveInStop, waveInUnprepareHeader,
+    CALLBACK_NULL, HWAVEIN, WAVEFORMATEX, WAVEHDR, WAVEINCAPSW, WAVE_MAPPER, WHDR_DONE,
 };
 
 use crate::mic::{encode_wav, Microphone};
@@ -31,6 +36,7 @@ enum Signal {
 pub struct WaveMicrophone {
     tx: Option<Sender<Signal>>,
     thread: Option<JoinHandle<Result<Option<Vec<u8>>, ()>>>,
+    live: Option<Receiver<Vec<u8>>>,
 }
 
 impl Default for WaveMicrophone {
@@ -44,6 +50,7 @@ impl WaveMicrophone {
         Self {
             tx: None,
             thread: None,
+            live: None,
         }
     }
 
@@ -52,6 +59,7 @@ impl WaveMicrophone {
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(signal);
         }
+        self.live = None;
         let Some(thread) = self.thread.take() else {
             return Err(VoiceError::Speech);
         };
@@ -70,11 +78,13 @@ impl Microphone for WaveMicrophone {
         }
         let (tx, rx) = mpsc::channel();
         let (boot_tx, boot_rx) = mpsc::channel();
-        let thread = thread::spawn(move || capture(rx, boot_tx));
+        let (live_tx, live_rx) = mpsc::channel();
+        let thread = thread::spawn(move || capture(rx, boot_tx, live_tx));
         match boot_rx.recv_timeout(Duration::from_secs(2)) {
             Ok(Ok(())) => {
                 self.tx = Some(tx);
                 self.thread = Some(thread);
+                self.live = Some(live_rx);
                 Ok(())
             }
             _ => {
@@ -101,6 +111,56 @@ impl Microphone for WaveMicrophone {
     fn is_recording(&self) -> bool {
         self.thread.is_some()
     }
+
+    fn take_live(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        if let Some(live) = self.live.as_ref() {
+            while let Ok(chunk) = live.try_recv() {
+                out.extend_from_slice(&chunk);
+            }
+        }
+        out
+    }
+
+    fn device_name(&self) -> Option<String> {
+        default_input_name()
+    }
+}
+
+/// Name of the recording device WAVE_MAPPER uses right now (the Windows default).
+pub fn default_input_name() -> Option<String> {
+    const DRVM_MAPPER_PREFERRED_GET: u32 = 0x2000 + 21;
+    unsafe {
+        if waveInGetNumDevs() == 0 {
+            return None;
+        }
+        let mut id: u32 = u32::MAX;
+        let mut flags: u32 = 0;
+        let mapper = HWAVEIN(WAVE_MAPPER as isize);
+        let status = waveInMessage(
+            mapper,
+            DRVM_MAPPER_PREFERRED_GET,
+            &mut id as *mut u32 as usize,
+            &mut flags as *mut u32 as usize,
+        );
+        if status != 0 || id == u32::MAX {
+            return None;
+        }
+        let mut caps = WAVEINCAPSW::default();
+        if waveInGetDevCapsW(id as usize, &mut caps, std::mem::size_of::<WAVEINCAPSW>() as u32)
+            != 0
+        {
+            return None;
+        }
+        let name = std::ptr::addr_of!(caps.szPname).read_unaligned();
+        let end = name.iter().position(|ch| *ch == 0).unwrap_or(name.len());
+        let text = String::from_utf16_lossy(&name[..end]).trim().to_string();
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    }
 }
 
 impl Drop for WaveMicrophone {
@@ -109,7 +169,11 @@ impl Drop for WaveMicrophone {
     }
 }
 
-fn capture(rx: Receiver<Signal>, boot: Sender<Result<(), ()>>) -> Result<Option<Vec<u8>>, ()> {
+fn capture(
+    rx: Receiver<Signal>,
+    boot: Sender<Result<(), ()>>,
+    live: Sender<Vec<u8>>,
+) -> Result<Option<Vec<u8>>, ()> {
     let opened = unsafe { open_device() };
     let (handle, mut headers, _storage) = match opened {
         Ok(parts) => {
@@ -131,7 +195,10 @@ fn capture(rx: Receiver<Signal>, boot: Sender<Result<(), ()>>) -> Result<Option<
     let mut cancel = false;
     loop {
         if pcm.len() >= MAX_PCM {
-            break;
+            // Keep the most recent audio. Hands-free listening runs for a long
+            // time; only the current utterance matters.
+            let cut = pcm.len() - MAX_PCM / 2;
+            pcm.drain(..cut - (cut % 2));
         }
         match rx.recv_timeout(Duration::from_millis(20)) {
             Ok(Signal::Stop) => break,
@@ -139,7 +206,13 @@ fn capture(rx: Receiver<Signal>, boot: Sender<Result<(), ()>>) -> Result<Option<
                 cancel = true;
                 break;
             }
-            Err(RecvTimeoutError::Timeout) => unsafe { drain(&mut headers, handle, &mut pcm) },
+            Err(RecvTimeoutError::Timeout) => unsafe {
+                let before = pcm.len();
+                drain(&mut headers, handle, &mut pcm);
+                if pcm.len() > before {
+                    let _ = live.send(pcm[before..].to_vec());
+                }
+            },
         }
     }
     unsafe {

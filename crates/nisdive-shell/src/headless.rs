@@ -39,6 +39,10 @@ fn emit(outcome: &Outcome) -> Result<(), String> {
     if !outcome.text.is_empty() {
         writeln!(stdout, "{}", outcome.text).map_err(|err| format!("Could not print: {err}"))?;
     }
+    if !outcome.spoken.is_empty() {
+        writeln!(stdout, "spoken: {}", outcome.spoken)
+            .map_err(|err| format!("Could not print: {err}"))?;
+    }
     if let Some(code) = &outcome.confirmation_code {
         writeln!(stdout, "confirmation-code: {code}")
             .map_err(|err| format!("Could not print: {err}"))?;
